@@ -33,7 +33,12 @@ docker compose exec nestjs-api npm run start:dev
 
 Services:
 - `nestjs-api` — NestJS API, port `3000`
-- `db` — PostgreSQL 17, port `5432`, database `streamtube`, user/password `streamtube`
+- `db` — PostgreSQL 17, host port `15432` → container `5432`, database `streamtube`, user/password `streamtube`
+- `mailpit` — SMTP sink (Fase 02), SMTP `1025`, UI `8025`
+- `redis` — Redis 7 for BullMQ (Fase 03), host port `16379` → container `6379`
+- `minio` — S3-compatible object storage (Fase 03), API `19000`, console `19001`, bucket `streamtube-videos`
+- `minio-init` — one-shot init container that idempotently creates the videos bucket
+- `video-worker` — dedicated NestJS process (no HTTP) that consumes BullMQ jobs; installs `ffmpeg` + `ffprobe` in its own image (`Dockerfile.worker`)
 
 All verification and teardown commands run on the **host machine**:
 
@@ -148,6 +153,42 @@ NestJS with standard module structure. Source lives in `src/`, compiled output i
 
 - Each domain feature gets its own module (e.g., `UsersModule`, `VideosModule`) registered in `AppModule`
 - Controllers handle HTTP routing; Services hold business logic; both are scoped to their module
+
+### Videos Module (Fase 03)
+
+- **`VideosModule`** (`src/videos/`) — draft creation, multipart orchestration, playback and download.
+  - `POST /videos` (auth) — creates the DB row and a `CreateMultipartUpload` on MinIO/S3, returns `{ videoId, publicId, uploadId, key, partSize, partCount }`.
+  - `GET /videos/:id/parts?count=N&startPart=1` (auth, owner) — returns `N` presigned `UploadPart` URLs so the client uploads chunks straight to storage (the API never proxies bytes).
+  - `POST /videos/:id/complete` (auth, owner) — issues `CompleteMultipartUpload`, transitions `draft → uploaded` and enqueues the `video.process` job.
+  - `DELETE /videos/:id/upload` (auth, owner) — aborts the multipart upload and deletes the draft.
+  - `GET /videos/:publicId` (public) — returns metadata + a **presigned playback URL** (Range/206 is delegated to the storage layer).
+  - `GET /videos/:publicId/download` (public) — 302 redirect to a presigned URL with `response-content-disposition=attachment`.
+- **Status lifecycle:** `draft → uploaded → processing → ready | failed`. Transitions guarded by conditional `UPDATE ... WHERE status = :from` to avoid double-processing under concurrent workers.
+- **Public URL:** `public_id` is a 11-char `nanoid` string (unique). `nanoid` is pinned to `^3.3.11` (CommonJS) because v5+ is ESM-only and incompatible with the current `ts-jest` transformer.
+
+### Storage (`StorageModule`)
+
+`StorageService` wraps `@aws-sdk/client-s3` and `@aws-sdk/s3-request-presigner`:
+
+- Two S3 clients: **internal** (docker network, `minio:9000`, used by API/worker) and **public** (host-facing endpoint, used only for signing so browsers can hit the URLs). Presigned URLs are always signed with the public client.
+- Key layout: `videos/{videoId}/source/{filename}` for the source, `videos/{videoId}/thumbnail.jpg` for the thumbnail.
+- Exposes `createMultipartUpload`, `presignUploadPart`, `completeMultipartUpload`, `abortMultipartUpload`, `presignGet` (with optional `contentDisposition`), `putObject`, `getObjectStream`, `deleteObjectsByPrefix`, `listInProgressMultipartUploads`.
+
+### Queue (`QueueModule` — BullMQ)
+
+- Two named queues: `video-processing` (per-upload job) and `video-cleanup` (repeatable).
+- Jobs retry with exponential backoff (`attempts: 5` default). `removeOnComplete: 1000`, `removeOnFail: false` for post-mortem.
+- Queue names are compile-time constants — `@InjectQueue(name)` requires literals.
+
+### Worker (`WorkerModule` in `src/worker/`)
+
+- Runs as a dedicated container (`Dockerfile.worker`, `node:25.6.0-slim` + `ffmpeg`) bootstrapped via `NestFactory.createApplicationContext` in `src/worker/main.ts` — **no HTTP listener**.
+- **`VideoProcessor`** (`@Processor('video-processing')`): downloads the source to a temp dir, runs `ffprobe` for metadata, extracts a JPEG thumbnail at `duration/2` with `fluent-ffmpeg`, uploads the thumbnail, and transitions the row to `ready`. On error it rolls the row back to `uploaded` so BullMQ retries pick it up; only after retries are exhausted does `onFailed` set `status=failed` with `error_message`.
+- **`CleanupProcessor`** (`@Processor('video-cleanup')`): aborts orphan multipart uploads older than `VIDEO_ORPHAN_UPLOAD_MAX_AGE_HOURS` and deletes the corresponding `draft` rows. Scheduled by `WorkerBootstrapService.onModuleInit` with `jobId: 'orphan-cleanup'` (dedupes across worker replicas), repeating every 1h.
+
+### Testing note (Fase 03)
+
+Integration tests for the worker and storage run against **real** MinIO, Redis, Postgres and FFmpeg — per project rule, we do not mock what the Compose stack can run. `Dockerfile.dev` (the `nestjs-api` image) also installs `ffmpeg` so those integration tests can execute inside the API container.
 
 ## Code Conventions
 

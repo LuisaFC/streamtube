@@ -1,0 +1,9 @@
+FROM node:25.6.0-slim
+
+RUN apt update && apt install -y ffmpeg procps curl && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /home/node/app
+
+USER node
+
+CMD ["node", "dist/worker/main.js"]
